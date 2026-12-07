@@ -31,6 +31,10 @@ from verl.utils.distributed.device import get_device_id, get_device_name, get_to
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
 
+# A receiver that fails after taking a request replies with this prefix and the error,
+# so the sender raises instead of waiting on a reply that never comes.
+_RECEIVER_ERROR = b"receiver-error:"
+
 
 class TensorMetadata(TypedDict):
     name: str
@@ -100,6 +104,7 @@ class BucketedWeightSender:
         self.shm = None
         self._reply_pending = False
         self._sent_last = False
+        self._receiver_failed = False
 
     async def async_send_weights(self, weights):
         """
@@ -112,6 +117,7 @@ class BucketedWeightSender:
 
         self._reply_pending = False
         self._sent_last = False
+        self._receiver_failed = False
         try:
             self._init_socket()
             self._init_buffer()
@@ -168,7 +174,7 @@ class BucketedWeightSender:
             # A sender that fails or is cancelled, even before the buffer handshake, would leave the receiver
             # waiting forever. REQ alternates send and recv, so a reply still owed is taken first; POLLOUT
             # then waits for the receiver to connect unless is_last was already sent.
-            if self.socket is not None:
+            if self.socket is not None and not self._receiver_failed:
                 try:
                     if self._reply_pending and self.socket.poll(10_000):
                         self.socket.recv()
@@ -220,8 +226,13 @@ class BucketedWeightSender:
         self._reply_pending = True
         if is_last:
             self._sent_last = True
-        self.socket.recv()
+        reply = self.socket.recv()
         self._reply_pending = False
+        if reply.startswith(_RECEIVER_ERROR):
+            self._receiver_failed = True
+            raise RuntimeError(
+                f"weight receiver failed: {reply[len(_RECEIVER_ERROR) :].decode('utf-8', errors='replace')}"
+            )
 
     def _cleanup(self):
         """clean up"""
@@ -289,6 +300,8 @@ class BucketedWeightReceiver:
         self.buffer = None
         self.shm = None
         self._ack_pending = False
+        self._reply_owed = False
+        self._failure = ""
 
     def receive_weights(self, on_bucket_received: callable):
         """
@@ -301,13 +314,14 @@ class BucketedWeightReceiver:
             (e.g. vLLM ``add_lora``, which takes one adapter dict per call) can
             defer their finalization until the whole adapter has arrived.
         """
+        weights = []
         try:
             self._init_socket()
             self._init_buffer()
 
             # receive bucket and update weights
             while True:
-                metadata = self.socket.recv_pyobj()
+                metadata = self._recv_request()
                 self._raise_if_aborted(metadata)
                 weights, tensor = [], None
                 for name, meta in metadata["bucket_meta"].items():
@@ -324,20 +338,37 @@ class BucketedWeightReceiver:
                 is_last = metadata["is_last"]
                 on_bucket_received(weights, is_last)
                 get_torch_device().synchronize()
-                del weights, tensor
+                weights, tensor = [], None
                 if not is_last:
-                    self.socket.send(b"")
+                    self._reply(b"")
                 else:
+                    self._reply_owed = False
                     self._ack_pending = True
                     break
+        except BaseException as exc:
+            # Drop this bucket's views before _cleanup closes the buffer they point into.
+            weights.clear()
+            tensor = None
+            self._failure = repr(exc)
+            raise
         finally:
             self._cleanup()
 
     def _raise_if_aborted(self, message):
         """Raise on the sender's abort marker; ``_cleanup`` acks it after releasing the buffer."""
         if isinstance(message, dict) and message.get("abort"):
+            self._reply_owed = False
             self._ack_pending = True
             raise RuntimeError("weight sender aborted the transfer")
+
+    def _recv_request(self):
+        message = self.socket.recv_pyobj()
+        self._reply_owed = True
+        return message
+
+    def _reply(self, payload: bytes):
+        self.socket.send(payload)
+        self._reply_owed = False
 
     def _init_socket(self):
         """Initialize ZMQ REP socket and connect."""
@@ -346,7 +377,7 @@ class BucketedWeightReceiver:
 
     def _init_buffer(self):
         """Receive and rebuild communication buffer from sender."""
-        comm_metadata = self.socket.recv_pyobj()
+        comm_metadata = self._recv_request()
         self._raise_if_aborted(comm_metadata)
         buffer, shm = None, None
         if not self.use_shm:
@@ -357,7 +388,7 @@ class BucketedWeightReceiver:
             shm_name = comm_metadata["name"]
             shm_size = comm_metadata["size"]
             buffer, shm = rebuild_shared_memory(shm_name, shm_size, dtype=torch.uint8)
-        self.socket.send(b"")
+        self._reply(b"")
         self.buffer = buffer
         self.shm = shm
 
@@ -383,5 +414,10 @@ class BucketedWeightReceiver:
         if self.socket is not None:
             if self._ack_pending:
                 self.socket.send(b"")
+            elif self._reply_owed:
+                # Failed after taking a request: answer it with the error, mirroring the
+                # sender's abort marker, so the sender's recv() returns and raises.
+                self.socket.send(_RECEIVER_ERROR + self._failure.encode("utf-8", errors="replace"))
+            self._reply_owed = False
             self.socket.close()
             self.socket = None

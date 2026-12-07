@@ -197,6 +197,57 @@ def test_sender_failure_aborts_receiver(monkeypatch, fail_at):
         assert errors and "aborted" in errors[0]
 
 
+@pytest.mark.parametrize("fail_on", ["bucket", "last_bucket"])
+def test_receiver_failure_reaches_sender(monkeypatch, fail_on):
+    """A receiver whose bucket callback raises must answer the request it took, so the sender
+    raises the receiver's error instead of blocking forever in recv()."""
+    import threading
+
+    from verl.workers.rollout.vllm.utils import bucketed_weight_transfer
+
+    monkeypatch.setattr(bucketed_weight_transfer, "get_torch_device", lambda: _FakeTorchDevice())
+    monkeypatch.setattr(bucketed_weight_transfer, "is_support_ipc", lambda: False)
+    zmq_handle = _unique_zmq_handle()
+    receiver_errors = []
+
+    def on_bucket(weights, is_last):
+        if is_last == (fail_on == "last_bucket"):
+            raise ValueError("load_weights failed")
+
+    def receive():
+        receiver = bucketed_weight_transfer.BucketedWeightReceiver(zmq_handle, torch.device("cpu"), use_shm=True)
+        try:
+            receiver.receive_weights(on_bucket)
+        except ValueError as e:
+            receiver_errors.append(str(e))
+
+    def weights():
+        yield "w0", torch.ones(1 << 18)  # fills the 1 MiB bucket, so w1 sends it first
+        yield "w1", torch.ones(4)
+
+    receiver_thread = threading.Thread(target=receive, daemon=True)
+    receiver_thread.start()
+    sender = bucketed_weight_transfer.BucketedWeightSender(zmq_handle, bucket_size_mb=1, use_shm=True)
+    sender_errors = []
+
+    def send():
+        try:
+            asyncio.run(sender.async_send_weights(weights()))
+        except RuntimeError as e:
+            sender_errors.append(str(e))
+
+    sender_thread = threading.Thread(target=send, daemon=True)
+    sender_thread.start()
+    sender_thread.join(timeout=PROCESS_TIMEOUT)
+    receiver_thread.join(timeout=PROCESS_TIMEOUT)
+
+    assert not sender_thread.is_alive(), "sender still waiting for the receiver's reply"
+    assert not receiver_thread.is_alive()
+    assert receiver_errors == ["load_weights failed"]
+    assert len(sender_errors) == 1 and "weight receiver failed" in sender_errors[0]
+    assert "load_weights failed" in sender_errors[0]
+
+
 # ---------------------------------------------------------------------------
 # Process entry points (must be module-level for pickling with spawn)
 # ---------------------------------------------------------------------------
