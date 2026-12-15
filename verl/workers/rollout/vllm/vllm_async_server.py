@@ -777,6 +777,16 @@ class vLLMHttpServer:
         if not sampling_params.get("stop") and not sampling_params.get("bad_words"):
             sampling_params.setdefault("detokenize", False)
 
+        if "prompt_logprob_start" in sampling_params:
+            if _VLLM_VERSION < version.parse("0.34.0"):
+                # Before vLLM 0.34 prompt_logprob_start only pairs with prompt_logprob_token_ids;
+                # score every prompt row instead.
+                sampling_params.pop("prompt_logprob_start")
+            else:
+                # Prompt-logprob requests skip prefix-cache reads by default. vLLM caps the hit
+                # at prompt_logprob_start, so every scored row is still computed.
+                sampling_params.setdefault("skip_reading_prefix_cache", False)
+
         self._preprocess_sampling_params(sampling_params)
         # verl only uses the finished output, so it can skip intermediate updates.
         # With n > 1, FINAL_ONLY orders completions by sample index, which can
@@ -865,6 +875,7 @@ class vLLMHttpServer:
             output=final_res,
             num_prompt_logprobs=sampling_params.prompt_logprobs,
             result_dict=extra_fields,
+            prompt_logprob_start=getattr(sampling_params, "prompt_logprob_start", None),
         )
         token_ids = final_res.outputs[0].token_ids
         log_probs = None

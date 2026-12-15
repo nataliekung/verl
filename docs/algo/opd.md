@@ -2,7 +2,7 @@
 
 **Author:** [Jacob Helwig](https://jacobhelwig.github.io/)
 
-Last updated: 10/30/2026.
+Last updated: 12/15/2026.
 
 ## Background
 
@@ -262,6 +262,11 @@ Inference-engine config for this teacher; see [`RolloutConfig`](../../verl/worke
 - `inference.engine_kwargs.vllm.max_logprobs` — auto-bumped to `≥
   distillation.distillation_loss.topk` whenever the active loss mode requires
   top-k.
+- `inference.enable_prefix_caching` — default `true`. With vLLM >= 0.34 the
+  teacher scores only the response rows of a text request
+  (`prompt_logprob_start`) and reuses cached KV for the prompt, so samples that
+  share a prompt prefill it once per teacher replica. Older vLLM versions,
+  SGLang, and multi-modal requests score every row without reading the cache.
 
 `validate_and_prepare_for_distillation` rewrites
 `inference.prompt_length := prompt_length + response_length` and

@@ -777,16 +777,37 @@ def build_mtp_speculative_config(
     }
 
 
-def extract_prompt_logprobs(output: RequestOutput, num_prompt_logprobs: Optional[int], result_dict: dict[str, list]):
-    """Extract prompt log probabilities from generation output."""
+def extract_prompt_logprobs(
+    output: RequestOutput,
+    num_prompt_logprobs: Optional[int],
+    result_dict: dict[str, list],
+    prompt_logprob_start: Optional[int] = None,
+):
+    """Extract prompt log probabilities from generation output.
+
+    Rows up to ``prompt_logprob_start`` are not scored by vLLM and are filled with zeros, so the
+    result always has one row per prompt token.
+    """
     if num_prompt_logprobs is None:
         return
 
+    width = max(num_prompt_logprobs, 1)
+    first_scored = (prompt_logprob_start or 0) + 1
     prompt_logprobs_ls, prompt_ids_ls = [], []
     # NOTE: logprob of first prompt token is None. Index instead of slicing [1:]: FlatLogprobs in vLLM < 0.29 raises
     # IndexError on an empty slice, i.e. a one-token prompt.
     for position in range(1, len(output.prompt_logprobs)):
+        if position < first_scored:
+            prompt_logprobs_ls.append([0.0] * width)
+            prompt_ids_ls.append([0] * width)
+            continue
         logprobs_dict = output.prompt_logprobs[position]
+        if not logprobs_dict:
+            # A missing row here would shift every later row onto the wrong token.
+            raise RuntimeError(
+                f"vLLM returned no prompt logprobs at position {position} "
+                f"(prompt_logprob_start={prompt_logprob_start}, prompt length={len(output.prompt_logprobs)})."
+            )
         if num_prompt_logprobs == 0:
             token_id_str = list(logprobs_dict.keys())[0]
             logprob = logprobs_dict[token_id_str].logprob
@@ -808,8 +829,8 @@ def extract_prompt_logprobs(output: RequestOutput, num_prompt_logprobs: Optional
             prompt_ids_ls.append(prompt_ids)
 
     # NOTE: pad a dummy prompt logprob for last prompt token.
-    prompt_logprobs_ls.append([0.0] * max(num_prompt_logprobs, 1))
-    prompt_ids_ls.append([0] * max(num_prompt_logprobs, 1))
+    prompt_logprobs_ls.append([0.0] * width)
+    prompt_ids_ls.append([0] * width)
 
     result_dict["prompt_ids"] = prompt_ids_ls
     result_dict["prompt_logprobs"] = prompt_logprobs_ls

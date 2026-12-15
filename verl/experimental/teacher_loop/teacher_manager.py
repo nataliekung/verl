@@ -35,6 +35,7 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
 def _get_teacher_sampling_params(
     teacher_model_config: DistillationTeacherModelConfig,
     distillation_loss_config: DistillationLossConfig,
+    prompt_length: Optional[int] = None,
 ) -> dict[str, Any]:
     """Get sampling parameters for teacher model when computing log probabilities for distillation."""
     # Temperature has no effect on prompt_logprobs: the teacher performs a forward pass over
@@ -51,11 +52,17 @@ def _get_teacher_sampling_params(
     num_logprobs = distillation_loss_config.topk if distillation_loss_config.loss_settings.use_topk else 0
     # These params go to every teacher backend; set backend-only fields
     # (e.g. vLLM's `detokenize`) in that backend's server instead.
-    return {
+    sampling_params = {
         "max_tokens": 1,
         "temperature": 1.0,
         "prompt_logprobs": num_logprobs,
     }
+    if prompt_length is not None:
+        # The loss reads only response rows, so scoring can start at the last prompt row. This
+        # lets the server reuse cached prompt KV across samples of one prompt; a server that
+        # cannot honor the field drops it and scores every row.
+        sampling_params["prompt_logprob_start"] = prompt_length - 1
+    return sampling_params
 
 
 def _pad_teacher_outputs(
@@ -121,16 +128,28 @@ class AsyncTeacherLLMServerManager:
         mm_processor_kwargs: Optional[dict[str, Any]] = None,
         mm_processor_output: Optional[list[dict[str, Any]]] = None,
         routing_key: Optional[str] = None,
+        prompt_length: Optional[int] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Compute teacher log probabilities for a single unpadded sequence."""
+        """Compute teacher log probabilities for a single unpadded sequence.
+
+        ``prompt_length`` is the number of leading prompt tokens in ``sequence_ids``; when given,
+        rows before the last prompt token may come back unscored (zeros).
+        """
         multi_modal_data = multi_modal_data or {}
         teacher_key = self._resolve_teacher_key(routing_key)
         teacher_model_config = self.teacher_model_configs[teacher_key]
         client = self.teacher_client[teacher_key]
+        # Multi-modal prompts are re-tokenized by the server (see ``dedup_image_tokens``), so their
+        # row indices differ from ``sequence_ids``; score every row for them.
+        text_only = not multi_modal_data and mm_processor_output is None
+        if not (text_only and prompt_length is not None and 0 < prompt_length < len(sequence_ids)):
+            prompt_length = None
         teacher_output = await client.generate(
             request_id=uuid4().hex,
             prompt_ids=sequence_ids,
-            sampling_params=_get_teacher_sampling_params(teacher_model_config, self.distillation_loss_config),
+            sampling_params=_get_teacher_sampling_params(
+                teacher_model_config, self.distillation_loss_config, prompt_length=prompt_length
+            ),
             image_data=multi_modal_data.get("images"),
             video_data=multi_modal_data.get("videos"),
             audio_data=multi_modal_data.get("audios"),

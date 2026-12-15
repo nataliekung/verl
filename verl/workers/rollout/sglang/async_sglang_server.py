@@ -665,6 +665,8 @@ class SGLangHttpServer:
         # input-token logprobs for every position (top-K when K>0, sampled-token
         # logprob only when K==0). Translate to SGLang's per-request logprob API.
         prompt_logprobs = sampling_params.pop("prompt_logprobs", None)
+        # The teacher's vLLM-only scoring hint; SGLang scores every prompt row.
+        sampling_params.pop("prompt_logprob_start", None)
         return return_logprob, topk_log_probs, prompt_logprobs
 
     def _configure_topk_request(
